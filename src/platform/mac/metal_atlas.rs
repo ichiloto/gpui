@@ -1,5 +1,5 @@
 // Modified by Ichiloto from gpui 0.2.2: records each atlas texture it creates and releases
-// for get_atlas_memory.
+// for get_atlas_memory and accounts for textures through atlas shutdown.
 use crate::{
     AtlasKey, AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds, DevicePixels, PlatformAtlas,
     Point, Size, platform::AtlasTextureList,
@@ -61,7 +61,9 @@ impl PlatformAtlas for MetalAtlas {
 
     fn remove(&self, key: &AtlasKey) {
         let mut lock = self.0.lock();
-        let Some(id) = lock.tiles_by_key.get(key).map(|v| v.texture_id) else {
+        // A texture can hold many keys. Claim this key once, even when
+        // the texture is still needed by other images.
+        let Some(id) = lock.tiles_by_key.remove(key).map(|tile| tile.texture_id) else {
             return;
         };
 
@@ -70,11 +72,7 @@ impl PlatformAtlas for MetalAtlas {
             AtlasTextureKind::Polychrome => &mut lock.polychrome_textures,
         };
 
-        let Some(texture_slot) = textures
-            .textures
-            .iter_mut()
-            .find(|texture| texture.as_ref().is_some_and(|v| v.id == id))
-        else {
+        let Some(texture_slot) = textures.textures.get_mut(id.index as usize) else {
             return;
         };
 
@@ -82,9 +80,7 @@ impl PlatformAtlas for MetalAtlas {
             texture.decrement_ref_count();
 
             if texture.is_unreferenced() {
-                crate::record_atlas_texture_released(texture.get_bytes());
                 textures.free_list.push(id.index as usize);
-                lock.tiles_by_key.remove(key);
             } else {
                 *texture_slot = Some(texture);
             }
@@ -206,11 +202,15 @@ fn get_texture_bytes(texture: &metal::TextureRef) -> usize {
     texture.width() as usize * texture.height() as usize * texel
 }
 
-impl MetalAtlasTexture {
-    fn get_bytes(&self) -> usize {
-        get_texture_bytes(&self.metal_texture)
+impl Drop for MetalAtlasTexture {
+    fn drop(&mut self) {
+        // The last key can retire a texture during playback. Closing the
+        // atlas also drops textures that still contain live keys.
+        crate::record_atlas_texture_released(get_texture_bytes(&self.metal_texture));
     }
+}
 
+impl MetalAtlasTexture {
     fn allocate(&mut self, size: Size<DevicePixels>) -> Option<AtlasTile> {
         let allocation = self.allocator.allocate(size.into())?;
         let tile = AtlasTile {
@@ -296,3 +296,84 @@ impl From<etagere::Rectangle> for Bounds<DevicePixels> {
 struct AssertSend<T>(T);
 
 unsafe impl<T> Send for AssertSend<T> {}
+
+/// Run on a Mac with Metal. Two images share one texture, but each has its own lifetime.
+#[test]
+#[ignore = "requires a Metal device"]
+fn removing_one_atlas_key_keeps_its_neighbors_live() {
+    let atlas = MetalAtlas::new(Device::system_default().expect("Metal device"));
+    let key = |id| {
+        AtlasKey::Image(crate::RenderImageParams {
+            image_id: crate::ImageId(id),
+            frame_index: 0,
+        })
+    };
+    let insert = |key: &AtlasKey| {
+        atlas
+            .get_or_insert_with(key, &mut || {
+                Ok(Some((
+                    crate::size(DevicePixels(2), DevicePixels(2)),
+                    Cow::Owned(vec![255; 16]),
+                )))
+            })
+            .unwrap()
+            .unwrap()
+    };
+    let lookup = |key: &AtlasKey| atlas.get_or_insert_with(key, &mut || Ok(None)).unwrap();
+
+    let first = key(1);
+    let second = key(2);
+    let a = insert(&first);
+    let b = insert(&second);
+    assert_eq!(a.texture_id, b.texture_id);
+    atlas.remove(&first);
+    assert_eq!(lookup(&first), None, "retired image is still cached");
+    atlas.remove(&first);
+    assert_eq!(lookup(&second), Some(b.clone()));
+    assert_eq!(atlas.0.lock().texture(b.texture_id).live_atlas_keys, 1);
+
+    let replacement = insert(&first);
+    assert_eq!(replacement.texture_id, b.texture_id);
+    atlas.remove(&second);
+    assert_eq!(lookup(&first), Some(replacement));
+    atlas.remove(&first);
+    let state = atlas.0.lock();
+    assert!(state.tiles_by_key.is_empty());
+    assert!(state.polychrome_textures.textures.iter().all(Option::is_none));
+}
+
+/// Exercise the process counters without other atlases running.
+#[test]
+#[ignore = "requires a Metal device and an isolated test process"]
+fn closing_an_atlas_accounts_for_remaining_textures() {
+    let start = crate::get_atlas_memory();
+    {
+        let atlas = MetalAtlas::new(Device::system_default().expect("Metal device"));
+        let insert = |id| {
+            let key = AtlasKey::Image(crate::RenderImageParams {
+                image_id: crate::ImageId(id),
+                frame_index: 0,
+            });
+            atlas
+                .get_or_insert_with(&key, &mut || {
+                    Ok(Some((
+                        crate::size(DevicePixels(1024), DevicePixels(1024)),
+                        Cow::Owned(vec![17; 1024 * 1024 * 4]),
+                    )))
+                })
+                .unwrap()
+                .unwrap();
+            key
+        };
+        let first = insert(1);
+        let _second = insert(2);
+        atlas.remove(&first);
+        let live = crate::get_atlas_memory();
+        assert_eq!(live.created - start.created, 2);
+        assert_eq!(live.released - start.released, 1);
+        assert_eq!(live.live_bytes - start.live_bytes, 1024 * 1024 * 4);
+    }
+    let end = crate::get_atlas_memory();
+    assert_eq!(end.live_bytes, start.live_bytes);
+    assert_eq!(end.created - start.created, end.released - start.released);
+}

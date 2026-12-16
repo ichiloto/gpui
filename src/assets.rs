@@ -1,3 +1,4 @@
+// Modified by Ichiloto from gpui 0.2.2: exposes an opaque, pixel-free key for retiring atlas entries.
 use crate::{DevicePixels, Pixels, Result, SharedString, Size, size};
 use smallvec::SmallVec;
 
@@ -38,6 +39,21 @@ pub(crate) struct RenderImageParams {
     pub(crate) frame_index: usize,
 }
 
+/// The complete set of atlas entries for one render image. Keeping the key
+/// does not keep the CPU frame buffers alive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageAtlasKey {
+    pub(crate) id: ImageId,
+    pub(crate) frames: usize,
+}
+
+impl ImageAtlasKey {
+    /// The image whose frames these entries represent.
+    pub fn image_id(self) -> ImageId {
+        self.id
+    }
+}
+
 /// A cached and processed image, in BGRA format
 pub struct RenderImage {
     /// The ID associated with this image
@@ -56,6 +72,14 @@ impl PartialEq for RenderImage {
 impl Eq for RenderImage {}
 
 impl RenderImage {
+    /// Save the atlas identity for retirement after the last image owner exits.
+    pub fn atlas_key(&self) -> ImageAtlasKey {
+        ImageAtlasKey {
+            id: self.id,
+            frames: self.frame_count(),
+        }
+    }
+
     /// Create a new image from the given data.
     pub fn new(data: impl Into<SmallVec<[Frame; 1]>>) -> Self {
         static NEXT_ID: AtomicUsize = AtomicUsize::new(0);

@@ -1,3 +1,4 @@
+// Modified by Ichiloto from gpui 0.2.2: supports retiring images in all windows by atlas key.
 use std::{
     any::{TypeId, type_name},
     cell::{BorrowMutError, Ref, RefCell, RefMut},
@@ -2069,14 +2070,22 @@ impl App {
     /// If the current window is being updated, it will be removed from `App.windows`, you can use `current_window` to specify the current window.
     /// This is a no-op if the image is not in the sprite atlas.
     pub fn drop_image(&mut self, image: Arc<RenderImage>, current_window: Option<&mut Window>) {
-        // remove the texture from all other windows
-        for window in self.windows.values_mut().flatten() {
-            _ = window.drop_image(image.clone());
-        }
+        self.drop_image_by_key(image.atlas_key(), current_window);
+    }
 
-        // remove the texture from the current window
+    /// Removes every frame of an image from each window's atlas, including
+    /// the current window borrowed out of the app during a draw. Call only
+    /// after the image is no longer used by any live or replayable scene.
+    pub fn drop_image_by_key(
+        &mut self,
+        key: crate::ImageAtlasKey,
+        current_window: Option<&mut Window>,
+    ) {
+        for window in self.windows.values_mut().flatten() {
+            window.drop_image_by_key(key);
+        }
         if let Some(window) = current_window {
-            _ = window.drop_image(image);
+            window.drop_image_by_key(key);
         }
     }
 

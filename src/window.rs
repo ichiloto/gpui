@@ -1,3 +1,4 @@
+// Modified by Ichiloto from gpui 0.2.2: supports retiring all frames of an image by atlas key.
 // Modified by Ichiloto from gpui 0.2.2: adds Window::paint_image_subpixel, which paints an
 // image at exactly the given bounds; paint_image keeps snapping them to whole device pixels.
 #[cfg(any(feature = "inspector", debug_assertions))]
@@ -3236,16 +3237,18 @@ impl Window {
 
     /// Removes an image from the sprite atlas.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
-        for frame_index in 0..data.frame_count() {
+        self.drop_image_by_key(data.atlas_key());
+        Ok(())
+    }
+
+    pub(crate) fn drop_image_by_key(&mut self, key: crate::ImageAtlasKey) {
+        for frame_index in 0..key.frames {
             let params = RenderImageParams {
-                image_id: data.id,
+                image_id: key.id,
                 frame_index,
             };
-
-            self.sprite_atlas.remove(&params.clone().into());
+            self.sprite_atlas.remove(&params.into());
         }
-
-        Ok(())
     }
 
     /// Add a node to the layout tree for the current frame. Takes the `Style` of the element for which
